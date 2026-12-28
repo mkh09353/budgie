@@ -2,41 +2,41 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleDisplayName</key>
-	<string>Budgie</string>
-	<key>CFBundleExecutable</key>
-	<string>Budgie</string>
-	<key>CFBundleIconFile</key>
-	<string>Budgie</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.maxheadley.budgie</string>
-	<key>CFBundleName</key>
-	<string>Budgie</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.9</string>
-	<key>CFBundleVersion</key>
-	<string>14</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
-	<key>LSUIElement</key>
-	<true/>
-	<key>NSAudioCaptureUsageDescription</key>
-	<string>Budgie records the audio this Mac plays during a meeting you start, so it can transcribe the other people on the call. Nothing leaves this Mac.</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Budgie records your voice while you hold the push-to-talk key, and your side of a meeting you record, then transcribes it on this Mac.</string>
-	<key>SUAutomaticallyUpdate</key>
-	<true/>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
-	<key>SUFeedURL</key>
-	<string>https://github.com/mkh09353/budgie/releases/latest/download/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>PDJq8Xm/MUZiOV0d7e0xQ0dx176nFQvkOqHhr9dtsww=</string>
-	<key>SUScheduledCheckInterval</key>
-	<integer>3600</integer>
+    <key>CFBundleName</key>
+    <string>Budgie</string>
+    <key>CFBundleDisplayName</key>
+    <string>Budgie</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.maxheadley.budgie</string>
+    <key>CFBundleVersion</key>
+    <string>14</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.9</string>
+    <key>CFBundleExecutable</key>
+    <string>Budgie</string>
+    <key>CFBundleIconFile</key>
+    <string>Budgie</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Budgie records your voice while you hold the push-to-talk key, and your side of a meeting you record, then transcribes it on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Budgie records the audio this Mac plays during a meeting you start, so it can transcribe the other people on the call. Nothing leaves this Mac.</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/mkh09353/budgie/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>PDJq8Xm/MUZiOV0d7e0xQ0dx176nFQvkOqHhr9dtsww=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>3600</integer>
 </dict>
 </plist>
