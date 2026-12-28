@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let recorder = AudioRecorder()
     private let engine = StandardTranscriber()
     private let streamingEngine = StreamingTranscriber()
+    private let unifiedEngine = UnifiedTranscriber()
     private var keyMonitor: KeyMonitor?
     private let meetingRecorder = MeetingRecorder()
     private var meetingFolder: URL?
@@ -43,9 +44,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// tap (the start of a double tap) never types anything.
     private var typingHeld = false
     private var heldPartial: String?
+    /// How the current dictation's text is cleaned up: steps for the app in
+    /// front when it started, and the text before the cursor once read.
+    private var cleanup = CleanupPipeline(
+        steps: CleanupSteps(), vocabulary: VocabularyCorrector(entries: []), textBeforeCursor: nil
+    )
+    /// Tags the cursor read of the current dictation, so a late answer for an
+    /// earlier one is dropped.
+    private var cursorReadID = UUID()
     /// A tap-length recording, kept until we know whether a second tap follows.
     private var pausedTake: Take?
     private var punctuatedPreparationID: UUID?
+    private var unifiedPreparationID: UUID?
     private let workQueue = DispatchQueue(label: "com.maxheadley.budgie.work")
     private var cancellables = Set<AnyCancellable>()
 
@@ -87,6 +97,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             self.applyStreamingTranscript(partial)
         }
+        unifiedEngine.onWarmChange = { [weak self] warm in
+            guard let self, self.prefs.transcriptionMode == .unified else { return }
+            self.state.engineWarm = warm
+        }
+        unifiedEngine.onPartial = { [weak self] partial in
+            guard let self else { return }
+            if self.startTrace != nil, self.startTrace?.firstText == nil {
+                self.startTrace?.firstText = Log.uptime
+            }
+            self.applyStreamingTranscript(partial)
+        }
         recorder.onLevel = { [weak self] level in self?.state.level = level }
         recorder.onFirstBuffer = { [weak self] heard in
             guard let self, self.startTrace != nil, self.startTrace?.firstAudio == nil else { return }
@@ -96,6 +117,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.state.recordMeetingLevels(me: me, them: them)
         }
         reloadMeetings()
+
+        // Open the microphone now, and again after sleep, so the first press
+        // doesn't wait on macOS bringing the input device up.
+        recorder.prewarm(reason: "launch")
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self?.recorder.prewarm(reason: "wake")
+            }
+        }
 
         // Permissions are requested by the setup window — one at a time, in
         // order — instead of stacking three system dialogs here at launch.
@@ -108,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             state.dictation = .error("Finish setup to start dictating.")
         }
         refreshPunctuatedModelStatus()
+        refreshUnifiedModelStatus()
         StandardTranscriber.removeLegacyModels()
 
         // Start the selected engine now so the first dictation finds it warm.
@@ -115,6 +148,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             prefs.transcriptionMode = .streaming
             activateSelectedEngine(.streaming)
             preparePunctuatedMode()
+        } else if prefs.transcriptionMode == .unified
+                    && !(UnifiedTranscriber.modelAvailable && UnifiedTranscriber.libraryAvailable) {
+            // The model was deleted (or this build lacks the library): use
+            // Live meanwhile, and fetch the model again if it can run.
+            Log.warning(.engine, "Live+ unavailable at launch; using Live")
+            prefs.transcriptionMode = .streaming
+            activateSelectedEngine(.streaming)
+            if UnifiedTranscriber.libraryAvailable { prepareUnifiedMode() }
         } else {
             activateSelectedEngine(prefs.transcriptionMode)
         }
@@ -200,6 +241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if state.meeting.isRecording { finishMeetingRecording() }
         engine.shutdown()
         streamingEngine.shutdown(wait: true)
+        // Must finish before exit: ggml's Metal backend asserts if a model
+        // is still loaded when the process tears down.
+        unifiedEngine.shutdown(wait: true)
     }
 
     // MARK: - Menu bar item & Saved panel
@@ -415,9 +459,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !state.meeting.isBusy else { return }
         state.meeting = .processing(.transcribingMe)
         startTranscribeAnimation()
+        // Read on the main thread, before the job leaves it.
+        let vocabulary = self.vocabulary
         guard let live else {
             runMeetingJob(folder: folder) { engine, progress in
-                try MeetingLibrary.transcribe(folder: folder, engine: engine, progress: progress)
+                try MeetingLibrary.transcribe(folder: folder, engine: engine,
+                                              vocabulary: vocabulary, progress: progress)
             }
             return
         }
@@ -427,12 +474,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .success(let words):
                 self.runMeetingJob(folder: folder) { _, progress in
                     progress(.saving)
-                    return try MeetingLibrary.save(folder: folder, me: words.me, them: words.them)
+                    return try MeetingLibrary.save(folder: folder, me: words.me, them: words.them,
+                                                   vocabulary: vocabulary)
                 }
             case .failure(let error):
                 Log.warning(.meeting, "live meeting transcription failed, retrying from the files: \(error)")
                 self.runMeetingJob(folder: folder) { engine, progress in
-                    try MeetingLibrary.transcribe(folder: folder, engine: engine, progress: progress)
+                    try MeetingLibrary.transcribe(folder: folder, engine: engine,
+                                                  vocabulary: vocabulary, progress: progress)
                 }
             }
         }
@@ -617,10 +666,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch mode {
         case .standard:
             streamingEngine.shutdown()
+            unifiedEngine.shutdown()
             engine.warmUp()
         case .streaming:
             engine.shutdown()
+            unifiedEngine.shutdown()
             streamingEngine.warmUp()
+        case .unified:
+            engine.shutdown()
+            streamingEngine.shutdown()
+            unifiedEngine.warmUp()
         }
     }
 
@@ -628,13 +683,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch mode {
         case .streaming:
             punctuatedPreparationID = nil
+            unifiedPreparationID = nil
             state.pendingTranscriptionMode = nil
             refreshPunctuatedModelStatus()
+            refreshUnifiedModelStatus()
             if prefs.transcriptionMode != .streaming {
                 prefs.transcriptionMode = .streaming
             }
+        case .unified:
+            guard prefs.transcriptionMode != .unified else {
+                state.pendingTranscriptionMode = nil
+                return
+            }
+            punctuatedPreparationID = nil
+            guard UnifiedTranscriber.libraryAvailable else {
+                state.unifiedModelStatus = .failed("This copy of Budgie doesn't include the Live+ speech library.")
+                return
+            }
+            if UnifiedTranscriber.modelAvailable {
+                state.unifiedModelStatus = .ready
+                state.pendingTranscriptionMode = nil
+                prefs.transcriptionMode = .unified
+                return
+            }
+            guard !state.unifiedModelStatus.isDownloading else {
+                state.pendingTranscriptionMode = .unified
+                return
+            }
+            prepareUnifiedMode()
         case .standard:
             guard prefs.transcriptionMode != .standard else { return }
+            unifiedPreparationID = nil
             if StandardTranscriber.standardModelAvailable {
                 state.punctuatedModelStatus = .ready
                 state.pendingTranscriptionMode = nil
@@ -668,14 +747,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch result {
             case .success:
                 self.state.punctuatedModelStatus = .ready
-                self.switchToPreparedPunctuatedModeIfPossible()
+                self.switchToPreparedModeIfPossible()
             case .failure(let error):
                 self.state.punctuatedModelStatus = .failed(self.punctuatedPreparationMessage(error))
                 self.state.pendingTranscriptionMode = nil
-                if self.prefs.transcriptionMode != .streaming {
+                if self.prefs.transcriptionMode == .standard {
                     self.prefs.transcriptionMode = .streaming
                 } else {
-                    self.activateSelectedEngine(.streaming)
+                    self.activateSelectedEngine(self.prefs.transcriptionMode)
                 }
             }
         }
@@ -689,17 +768,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func switchToPreparedPunctuatedModeIfPossible() {
-        guard state.pendingTranscriptionMode == .standard else { return }
-        guard state.punctuatedModelStatus.isReady else { return }
-        guard prefs.transcriptionMode != .standard else {
+    /// Switches to a mode that was waiting on its model, once the model is
+    /// ready and no dictation is in progress.
+    private func switchToPreparedModeIfPossible() {
+        guard let pending = state.pendingTranscriptionMode else { return }
+        switch pending {
+        case .standard: guard state.punctuatedModelStatus.isReady else { return }
+        case .unified: guard state.unifiedModelStatus.isReady else { return }
+        case .streaming: break
+        }
+        guard prefs.transcriptionMode != pending else {
             state.pendingTranscriptionMode = nil
             return
         }
         guard canSwitchTranscriptionModeNow else { return }
 
         state.pendingTranscriptionMode = nil
-        prefs.transcriptionMode = .standard
+        prefs.transcriptionMode = pending
+    }
+
+    private func prepareUnifiedMode() {
+        let requestID = UUID()
+        unifiedPreparationID = requestID
+        state.pendingTranscriptionMode = .unified
+        state.unifiedModelStatus = .downloading
+        state.unifiedDownloadProgress = UnifiedTranscriber.modelAvailable ? nil : 0
+
+        unifiedEngine.prepareForActivation(
+            progress: { [weak self] fraction in
+                guard let self, self.state.unifiedModelStatus.isDownloading else { return }
+                self.state.unifiedDownloadProgress = fraction
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.state.unifiedDownloadProgress = nil
+
+                guard self.unifiedPreparationID == requestID else {
+                    // The user picked another mode meanwhile.
+                    self.refreshUnifiedModelStatus()
+                    if self.prefs.transcriptionMode != .unified { self.unifiedEngine.shutdown() }
+                    self.switchToPreparedModeIfPossible()
+                    return
+                }
+
+                self.unifiedPreparationID = nil
+                switch result {
+                case .success:
+                    self.state.unifiedModelStatus = .ready
+                    self.switchToPreparedModeIfPossible()
+                case .failure(let error):
+                    self.state.unifiedModelStatus = .failed(self.unifiedPreparationMessage(error))
+                    if self.state.pendingTranscriptionMode == .unified {
+                        self.state.pendingTranscriptionMode = nil
+                    }
+                    if self.prefs.transcriptionMode == .unified {
+                        self.prefs.transcriptionMode = .streaming
+                    }
+                }
+            }
+        )
+    }
+
+    private func refreshUnifiedModelStatus() {
+        if UnifiedTranscriber.modelAvailable {
+            state.unifiedModelStatus = .ready
+        } else if !state.unifiedModelStatus.isDownloading {
+            state.unifiedModelStatus = .unavailable
+        }
+    }
+
+    private func unifiedPreparationMessage(_ error: Error) -> String {
+        if let error = error as? StreamingTranscriberError {
+            switch error {
+            case .modelDownloadFailed:
+                return "Download failed. Check your connection and try again."
+            case .libraryMissing, .libraryLoadFailed, .symbolMissing:
+                return "This copy of Budgie doesn't include the Live+ speech library."
+            default:
+                break
+            }
+        }
+        return "Could not prepare Live+ mode."
     }
 
     private var canSwitchTranscriptionModeNow: Bool {
@@ -828,7 +977,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dictationTarget = target
         typingHeld = holdTyping
         heldPartial = nil
-        if mode == .streaming {
+        prepareCleanup(mode: mode, target: target)
+        if mode == .unified {
+            streamingSessionActive = true
+            streamingLiveText = ""
+            unifiedEngine.beginSession(vocabulary: prefs.vocabulary.map(\.term))
+            recorder.onBuffer = { [weak self] buffer in
+                self?.unifiedEngine.append(buffer)
+            }
+        } else if mode == .streaming {
             streamingSessionActive = true
             streamingLiveText = ""
             streamingEngine.beginSession()
@@ -838,9 +995,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             recorder.onBuffer = nil
         }
-        recorder.start()
-        startTrace?.micReady = Log.uptime
-        startTrace?.mic = recorder.lastStartTiming
+        let pressed = press.pressed
+        recorder.start { [weak self] timing in
+            guard let self, self.startTrace?.pressed == pressed else { return }
+            self.startTrace?.micReady = timing.readyAt
+            self.startTrace?.mic = timing
+        }
         state.recordingStarted = Date()
         state.dictation = .recording
     }
@@ -863,7 +1023,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recordingMode = nil
         let wav = recorder.stop(shouldWriteWav: mode == .standard)
         recorder.onBuffer = nil
-        if let trace = startTrace {
+        if var trace = startTrace {
+            if trace.micReady == nil {
+                // Released before the mic-ready callback reached the main thread.
+                trace.micReady = recorder.lastStartTiming.readyAt
+                trace.mic = recorder.lastStartTiming
+            }
             startTrace = nil
             let line = "dictation start (\(mode.label), held \(Log.ms(duration))): \(trace.summary)"
             if trace.isSlow {
@@ -880,11 +1045,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Throws a recording away without transcribing it.
     private func discard(_ take: Take) {
         if take.mode == .streaming { streamingEngine.cancelSession() }
+        if take.mode == .unified { unifiedEngine.cancelSession() }
         if let wav = take.wav { try? FileManager.default.removeItem(at: wav) }
         streamingSessionActive = false
         streamingLiveText = ""
         heldPartial = nil
-        switchToPreparedPunctuatedModeIfPossible()
+        switchToPreparedModeIfPossible()
     }
 
     /// `ticket` is the save a `.note` transcript belongs to.
@@ -900,7 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let recordingDuration = take.duration
 
         guard recordingDuration >= Config.minRecordingSeconds,
-              mode == .streaming || wav != nil else {
+              mode.streamsText || wav != nil else {
             discard(take)
             if target == .note { saveCoordinator.finishNote(ticket, text: nil) }
             return
@@ -933,6 +1099,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     Log.error(.dictation, "Live transcription failed: \(error)")
                     errorMessage = self.streamingErrorMessage(error)
                 }
+            case .unified:
+                do {
+                    text = try self.unifiedEngine.finish()
+                } catch {
+                    Log.error(.dictation, "Live+ transcription failed: \(error)")
+                    errorMessage = self.unifiedErrorMessage(error)
+                }
             }
             if let wav { try? FileManager.default.removeItem(at: wav) }
             let latency = Date().timeIntervalSince(startedAt)
@@ -949,38 +1122,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 self.state.dictation = .idle
+                let cleanup = self.cleanup
                 // If the engine's final pass came back empty, fall back to the
                 // last live text (typed, or held back while undecided).
                 let liveText = self.streamingLiveText.isEmpty
                     ? (self.heldPartial ?? "")
                     : self.streamingLiveText
-                let finalText = mode == .streaming && text.isEmpty ? liveText : text
+                let finalText = mode.streamsText && text.isEmpty ? liveText : text
                 if target == .note {
                     self.streamingSessionActive = false
                     self.streamingLiveText = ""
                     self.heldPartial = nil
-                    self.saveCoordinator.finishNote(ticket, text: finalText.isEmpty ? nil : finalText)
-                    self.switchToPreparedPunctuatedModeIfPossible()
+                    let note = cleanup.clean(finalText, fitToCursor: false)
+                    self.saveCoordinator.finishNote(ticket, text: note.isEmpty ? nil : note)
+                    self.switchToPreparedModeIfPossible()
                     return
                 }
                 self.heldPartial = nil
                 guard !finalText.isEmpty else {
                     self.streamingSessionActive = false
                     self.streamingLiveText = ""
-                    self.switchToPreparedPunctuatedModeIfPossible()
+                    self.switchToPreparedModeIfPossible()
                     return
                 }
-                if mode == .streaming {
+                if mode.streamsText {
+                    // Cleaned like every partial, so only what changed is retyped.
                     self.applyStreamingTranscript(finalText)
+                    let typed = self.streamingLiveText
                     self.streamingSessionActive = false
                     self.streamingLiveText = ""
-                } else {
-                    self.deliver(finalText)
+                    self.finishDictation(typed, latency: latency, recordingDuration: recordingDuration)
+                    return
                 }
-                self.state.didFinish(finalText, latency: latency,
-                                     recordingDuration: recordingDuration)
-                if self.prefs.playSounds { NSSound(named: "Pop")?.play() }
-                self.switchToPreparedPunctuatedModeIfPossible()
+                let cleaned = cleanup.clean(finalText, fitToCursor: false)
+                guard cleanup.steps.aiRewrite, !cleaned.isEmpty else {
+                    let out = cleanup.fit(cleaned)
+                    self.deliver(out)
+                    self.finishDictation(out, latency: latency, recordingDuration: recordingDuration)
+                    return
+                }
+                // The rewrite holds the dictation open, like transcribing.
+                self.busy = true
+                self.state.dictation = .transcribing
+                self.startTranscribeAnimation()
+                let rewriteStarted = Date()
+                AIRewriter.shared.rewrite(cleaned, style: cleanup.steps.rewriteStyle) { rewritten in
+                    self.busy = false
+                    self.stopTranscribeAnimation()
+                    self.state.dictation = .idle
+                    let out = cleanup.fit(cleanup.vocabulary.apply(to: rewritten ?? cleaned))
+                    self.deliver(out)
+                    self.finishDictation(out, latency: latency + Date().timeIntervalSince(rewriteStarted),
+                                         recordingDuration: recordingDuration)
+                }
             }
         }
     }
@@ -1001,6 +1195,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         return "Streaming transcription failed."
+    }
+
+    private func unifiedErrorMessage(_ error: Error) -> String {
+        if let error = error as? StreamingTranscriberError {
+            switch error {
+            case .libraryMissing, .libraryLoadFailed, .symbolMissing:
+                return "The Live+ speech library is missing from this build."
+            case .modelFileMissing:
+                return "The Live+ model is missing. Pick Live+ in Settings to download it again."
+            default:
+                break
+            }
+        }
+        return "Live+ transcription failed."
     }
 
     private func standardErrorMessage(_ error: Error) -> String {
@@ -1036,9 +1244,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return "Could not prepare Punctuated mode."
     }
 
+    /// The user's vocabulary, ready to correct transcripts.
+    private var vocabulary: VocabularyCorrector {
+        VocabularyCorrector(entries: prefs.vocabulary)
+    }
+
+    /// Picks the cleanup steps for the app in front and, when the text will
+    /// be typed, reads what's before the cursor so it can be joined on.
+    private func prepareCleanup(mode: TranscriptionMode, target: DictationTarget) {
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        var steps = prefs.cleanupSteps(forBundleID: bundleID)
+        let typing = target == .focusedApp && prefs.insertMode == .type
+        if target == .note { steps.smartSpacing = false }
+        // Live text is typed as it's heard, so only Punctuated is rewritten.
+        if target == .note || mode.streamsText { steps.aiRewrite = false }
+        cleanup = CleanupPipeline(steps: steps, vocabulary: vocabulary, textBeforeCursor: nil)
+
+        let readID = UUID()
+        cursorReadID = readID
+        if typing, steps.smartSpacing {
+            CursorContext.read { [weak self] before in
+                guard let self, self.cursorReadID == readID else { return }
+                // Too late once Live typing has begun: the read may include it.
+                guard self.streamingLiveText.isEmpty else { return }
+                self.cleanup.textBeforeCursor = before
+            }
+        }
+        if steps.aiRewrite { AIRewriter.shared.prewarm(style: steps.rewriteStyle) }
+    }
+
+    private func finishDictation(_ text: String, latency: TimeInterval, recordingDuration: TimeInterval) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            state.didFinish(text, latency: latency, recordingDuration: recordingDuration)
+            if prefs.playSounds { NSSound(named: "Pop")?.play() }
+        }
+        switchToPreparedModeIfPossible()
+    }
+
     private func applyStreamingTranscript(_ text: String) {
         guard streamingSessionActive else { return }
-        let transcript = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Cleaned on every partial, so a fix to an earlier word ("code" then
+        // "code x" -> "Codex") is retyped like any other revision.
+        let transcript = cleanup.clean(text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !transcript.isEmpty else { return }
 
         // A note's words go to the save, never into the app.

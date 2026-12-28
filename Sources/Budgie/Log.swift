@@ -197,6 +197,8 @@ struct MicStartTiming {
     var engineStart: TimeInterval = 0
     var device = "unknown input"
     var sampleRate: Double = 0
+    /// Seconds since boot when the microphone finished opening.
+    var readyAt: TimeInterval = 0
 
     var total: TimeInterval { inputNode + installTap + engineStart }
 

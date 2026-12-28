@@ -122,6 +122,54 @@ final class PanelSnapshotTests: XCTestCase {
                    to: URL(fileURLWithPath: output).appendingPathComponent("settings-meetings.png"))
     }
 
+    func testRenderVocabularyAndCleanupSettings() throws {
+        guard let output = ProcessInfo.processInfo.environment["BUDGIE_RENDER_POPOVER"] else {
+            throw XCTSkip("Set BUDGIE_RENDER_POPOVER to a directory to render the settings tabs")
+        }
+        let prefs = UserPrefs.shared
+        let saved = (prefs.vocabulary, prefs.cleanup, prefs.appCleanupRules)
+        defer { (prefs.vocabulary, prefs.cleanup, prefs.appCleanupRules) = saved }
+        prefs.vocabulary = [
+            VocabularyEntry(term: "Medsender"),
+            VocabularyEntry(term: "Claude Code", heardAs: ["claude cog", " cloud code"]),
+            VocabularyEntry(term: "Ruhma"),
+        ]
+        var steps = CleanupSteps()
+        steps.aiRewrite = true
+        prefs.cleanup = steps
+        var terminal = CleanupSteps()
+        terminal.smartSpacing = false
+        prefs.appCleanupRules = [
+            AppCleanupRule(bundleID: "com.apple.Terminal", appName: "Terminal", steps: terminal),
+        ]
+        // The Settings window is 540x500; its tab bar takes about 50 pt.
+        let size = NSSize(width: 540, height: 450)
+        try render(VocabularyTab(prefs: prefs), size: size, appearance: .aqua,
+                   to: URL(fileURLWithPath: output).appendingPathComponent("settings-vocabulary.png"))
+        try render(CleanupTab(prefs: prefs), size: size, appearance: .aqua,
+                   to: URL(fileURLWithPath: output).appendingPathComponent("settings-cleanup.png"))
+    }
+
+    func testRenderLivePlusSettings() throws {
+        guard let output = ProcessInfo.processInfo.environment["BUDGIE_RENDER_POPOVER"] else {
+            throw XCTSkip("Set BUDGIE_RENDER_POPOVER to a directory to render the settings tab")
+        }
+        let size = NSSize(width: 540, height: 450)
+        let downloading = AppState()
+        downloading.pendingTranscriptionMode = .unified
+        downloading.unifiedModelStatus = .downloading
+        downloading.unifiedDownloadProgress = 0.42
+        try render(GeneralTab(state: downloading, prefs: UserPrefs.shared, onSelectTranscriptionMode: { _ in }),
+                   size: size, appearance: .aqua,
+                   to: URL(fileURLWithPath: output).appendingPathComponent("settings-liveplus-downloading.png"))
+        let ready = AppState()
+        ready.pendingTranscriptionMode = .unified
+        ready.unifiedModelStatus = .ready
+        try render(GeneralTab(state: ready, prefs: UserPrefs.shared, onSelectTranscriptionMode: { _ in }),
+                   size: size, appearance: .aqua,
+                   to: URL(fileURLWithPath: output).appendingPathComponent("settings-liveplus-ready.png"))
+    }
+
     func testRenderAboutSettings() throws {
         guard let output = ProcessInfo.processInfo.environment["BUDGIE_RENDER_POPOVER"] else {
             throw XCTSkip("Set BUDGIE_RENDER_POPOVER to a directory to render the settings tab")

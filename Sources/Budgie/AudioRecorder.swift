@@ -11,10 +11,15 @@ final class AudioRecorder {
     /// Called on the main thread, once per recording, with the uptime at
     /// which the first buffer arrived.
     var onFirstBuffer: ((TimeInterval) -> Void)?
-    /// How long the last `start()` took, step by step.
+    /// How long the last `start()` took, step by step. Written on the mic
+    /// queue; read it on the main thread only after `stop()` has returned.
     private(set) var lastStartTiming = MicStartTiming()
 
     private let engine = AVAudioEngine()
+    /// Opening the input device can take seconds when macOS is slow to bring
+    /// it up, so the engine is only ever touched on this queue, never on main
+    /// (where it froze the app and dropped key presses).
+    private let queue = DispatchQueue(label: "com.maxheadley.budgie.mic", qos: .userInitiated)
     private let lock = NSCondition()
     private var buffers: [AVAudioPCMBuffer] = []
     private var inputFormat: AVAudioFormat?
@@ -28,8 +33,27 @@ final class AudioRecorder {
         // next start reopen a different device, often slowly.
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { _ in
+        ) { [weak self] _ in
             Log.info(.audio, "audio configuration changed; input is now \(Self.defaultInputDescription())")
+            self?.prewarm(reason: "input changed")
+        }
+    }
+
+    /// Opens the input device without capturing anything, so the next press
+    /// doesn't pay for it. Leaves the engine in the same state a finished
+    /// dictation does (prepared, not running), so the mic indicator stays off.
+    func prewarm(reason: String) {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        queue.async { [self] in
+            lock.lock()
+            let busy = recording
+            lock.unlock()
+            guard !busy else { return }
+            let started = Log.uptime
+            let format = engine.inputNode.inputFormat(forBus: 0)
+            if format.sampleRate > 0 { engine.prepare() }
+            Log.debug(.audio, "mic warmed (\(reason)) in \(Log.ms(Log.uptime - started)): "
+                + "\(Self.defaultInputDescription()) @ \(Int(format.sampleRate)) Hz")
         }
     }
 
@@ -37,7 +61,17 @@ final class AudioRecorder {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
     }
 
-    func start() {
+    /// Starts capture on the mic queue and returns at once. `ready` runs on
+    /// the main thread once the microphone is open (or failed to open).
+    func start(ready: @escaping (MicStartTiming) -> Void = { _ in }) {
+        queue.async { [self] in
+            startOnQueue()
+            let timing = lastStartTiming
+            DispatchQueue.main.async { ready(timing) }
+        }
+    }
+
+    private func startOnQueue() {
         lock.lock()
         guard !recording else {
             lock.unlock()
@@ -57,6 +91,7 @@ final class AudioRecorder {
         }
         defer {
             timing.device = Self.defaultInputDescription()
+            timing.readyAt = Log.uptime
             lastStartTiming = timing
             Log.debug(.audio, "mic started: \(timing.summary)")
         }
@@ -126,7 +161,12 @@ final class AudioRecorder {
     }
 
     /// Stops capture and returns the WAV file URL, or nil if nothing usable.
+    /// Waits for a start that is still opening the mic to finish first.
     func stop(shouldWriteWav: Bool = true) -> URL? {
+        queue.sync { stopOnQueue(shouldWriteWav: shouldWriteWav) }
+    }
+
+    private func stopOnQueue(shouldWriteWav: Bool) -> URL? {
         lock.lock()
         guard recording else {
             lock.unlock()

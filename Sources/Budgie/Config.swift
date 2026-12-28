@@ -96,6 +96,53 @@ enum Config {
         return "\(devRoot)/parakeet.cpp/build-shared/libparakeet.dylib"
     }()
 
+    /// The Live+ model: NVIDIA's Parakeet Unified English 0.6B, which streams
+    /// punctuated, capitalized text. It runs on transcribe.cpp (not
+    /// parakeet.cpp) on the GPU, and is downloaded on first use. Pinned to the
+    /// exact file Hex ships, checked by size and SHA-256.
+    static let unifiedModelFileName = "parakeet-unified-en-0.6b-Q8_0.gguf"
+    static let unifiedModelDownloadURL = URL(
+        string: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/"
+            + "7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf"
+    )!
+    static let unifiedModelByteCount: Int64 = 731_357_568
+    static let unifiedModelSHA256 = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
+
+    static let unifiedModelCacheURL: URL = {
+        modelCacheDirectoryURL.appendingPathComponent(unifiedModelFileName)
+    }()
+
+    /// The cached download, or in a `swift run` dev build the repo's
+    /// `models/` copy when there is one.
+    static var unifiedModelPath: String {
+        let cached = unifiedModelCacheURL.path
+        if FileManager.default.fileExists(atPath: cached) { return cached }
+        if !runningFromAppBundle {
+            let development = "\(devRoot)/models/\(unifiedModelFileName)"
+            if FileManager.default.fileExists(atPath: development) { return development }
+        }
+        return cached
+    }
+
+    /// Live+ buffered-streaming geometry, in milliseconds (multiples of the
+    /// model's 80 ms frame). New text appears every chunk, at most
+    /// chunk + right after it was spoken: 0.48 s. Measured on an M4 over a
+    /// 10 s clip: 160+160 costs 33% of real time, 240+240 22%, 320+320 17%,
+    /// all with identical text. The model's own default (1.04 s + 1.04 s) is
+    /// cheaper still but slow to show words.
+    static let unifiedStreamChunkMs: Int32 = 240
+    static let unifiedStreamRightMs: Int32 = 240
+
+    /// transcribe.cpp plus Budgie's flat C wrapper, one self-contained dylib
+    /// (tools/build-transcribe.sh). `build.sh` bundles it when present.
+    static let transcribeLibraryPath: String = {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Frameworks/Transcribe/libbudgie_transcribe.dylib")
+            .path
+        if FileManager.default.fileExists(atPath: bundled) { return bundled }
+        return "\(devRoot)/TranscribeCpp/build-static/libbudgie_transcribe.dylib"
+    }()
+
     /// Ignore accidental key brushes while allowing brief, single-word dictation.
     static let minRecordingSeconds = 0.1
 

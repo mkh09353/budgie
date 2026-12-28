@@ -83,6 +83,9 @@ final class AppState: ObservableObject {
     @Published var recordingStarted: Date?
     @Published var pendingTranscriptionMode: TranscriptionMode?
     @Published var punctuatedModelStatus: PunctuatedModelStatus = .unavailable
+    /// The Live+ model's download/load state, and its download progress (0...1).
+    @Published var unifiedModelStatus: PunctuatedModelStatus = .unavailable
+    @Published var unifiedDownloadProgress: Double?
 
     @Published var meeting: MeetingState = .idle
     @Published var update: UpdateStatus?

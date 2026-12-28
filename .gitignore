@@ -9,9 +9,10 @@
 /icon-previews/
 
 # Build prerequisites — set up per the README, not part of this repo.
-# CrispASR and ParakeetCpp are their own git repos; models are large downloads.
+# CrispASR, ParakeetCpp and TranscribeCpp are their own git repos; models are large downloads.
 /CrispASR/
 /ParakeetCpp/
+/TranscribeCpp/
 /parakeet.cpp/
 /models/
 

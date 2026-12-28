@@ -62,6 +62,9 @@ enum InsertMode: String, CaseIterable, Identifiable {
 /// Which transcription backend should handle the push-to-talk session.
 enum TranscriptionMode: String, CaseIterable, Identifiable {
     case standard, streaming
+    /// Live+: Parakeet Unified English on transcribe.cpp, streaming text
+    /// with punctuation and capitals.
+    case unified
 
     var id: String { rawValue }
 
@@ -69,8 +72,15 @@ enum TranscriptionMode: String, CaseIterable, Identifiable {
         switch self {
         case .standard:  return "Punctuated"
         case .streaming: return "Live"
+        case .unified:   return "Live+"
         }
     }
+
+    /// Text is typed while the key is held (Live and Live+).
+    var streamsText: Bool { self != .standard }
+
+    /// Needs a model downloaded on first use (Punctuated and Live+).
+    var needsDownload: Bool { self != .streaming }
 }
 
 /// User-changeable settings, persisted to `UserDefaults`. Distinct from
@@ -136,6 +146,28 @@ final class UserPrefs: ObservableObject {
             Log.verbose = diagnosticLogging
         }
     }
+    /// Words and names written the user's way in dictations and meetings.
+    @Published var vocabulary: [VocabularyEntry] {
+        didSet {
+            if let data = try? JSONEncoder().encode(vocabulary) { d.set(data, forKey: "vocabulary") }
+        }
+    }
+    /// How dictations are cleaned up, unless the app in front has its own rule.
+    @Published var cleanup: CleanupSteps {
+        didSet { if let data = try? JSONEncoder().encode(cleanup) { d.set(data, forKey: "cleanup") } }
+    }
+    /// Apps with their own cleanup steps.
+    @Published var appCleanupRules: [AppCleanupRule] {
+        didSet {
+            if let data = try? JSONEncoder().encode(appCleanupRules) { d.set(data, forKey: "appCleanupRules") }
+        }
+    }
+
+    func cleanupSteps(forBundleID bundleID: String?) -> CleanupSteps {
+        guard let bundleID else { return cleanup }
+        return appCleanupRules.first { $0.bundleID == bundleID }?.steps ?? cleanup
+    }
+
     /// Checked-off saves stay visible (struck through) until cleared.
     @Published var showDoneItems: Bool {
         didSet { d.set(showDoneItems, forKey: "showDoneItems") }
@@ -158,6 +190,12 @@ final class UserPrefs: ObservableObject {
         panelPinned = d.bool(forKey: "panelPinned")
         showDoneItems = d.object(forKey: "showDoneItems") as? Bool ?? true
         diagnosticLogging = d.bool(forKey: "diagnosticLogging")
+        vocabulary = d.data(forKey: "vocabulary")
+            .flatMap { try? JSONDecoder().decode([VocabularyEntry].self, from: $0) } ?? []
+        cleanup = d.data(forKey: "cleanup")
+            .flatMap { try? JSONDecoder().decode(CleanupSteps.self, from: $0) } ?? CleanupSteps()
+        appCleanupRules = d.data(forKey: "appCleanupRules")
+            .flatMap { try? JSONDecoder().decode([AppCleanupRule].self, from: $0) } ?? []
         Log.verbose = diagnosticLogging
     }
 

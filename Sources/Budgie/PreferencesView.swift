@@ -19,6 +19,10 @@ struct PreferencesView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
             HotkeyTab(prefs: prefs)
                 .tabItem { Label("Hotkey", systemImage: "keyboard") }
+            VocabularyTab(prefs: prefs)
+                .tabItem { Label("Vocabulary", systemImage: "character.book.closed") }
+            CleanupTab(prefs: prefs)
+                .tabItem { Label("Cleanup", systemImage: "wand.and.stars") }
             MeetingsTab(prefs: prefs)
                 .tabItem { Label("Meetings", systemImage: "record.circle") }
             PermissionsTab(state: state, onRunSetup: onRunSetup)
@@ -26,13 +30,13 @@ struct PreferencesView: View {
             AboutTab(state: state, prefs: prefs, onCheckForUpdates: onCheckForUpdates)
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 480, height: 460)
+        .frame(width: 540, height: 500)
     }
 }
 
 // MARK: - General
 
-private struct GeneralTab: View {
+struct GeneralTab: View {
     @ObservedObject var state: AppState
     @ObservedObject var prefs: UserPrefs
     var onSelectTranscriptionMode: (TranscriptionMode) -> Void
@@ -70,7 +74,11 @@ private struct GeneralTab: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                punctuatedModelStatus
+                if requestedMode == .unified || state.unifiedModelStatus.isDownloading {
+                    unifiedModelStatus
+                } else {
+                    punctuatedModelStatus
+                }
             }
 
             Divider().padding(.vertical, 4)
@@ -86,11 +94,60 @@ private struct GeneralTab: View {
         switch requestedMode {
         case .streaming:
             return "Streams text while you speak. This is Budgie's default mode."
+        case .unified:
+            if state.pendingTranscriptionMode == .unified {
+                return "Your current mode stays active until the Live+ model is ready."
+            }
+            return "Streams text with punctuation and capitals while you speak, "
+                + "using a larger, more accurate model on the GPU."
         case .standard:
             if state.pendingTranscriptionMode == .standard {
                 return "Live mode stays active until the Punctuated model is ready."
             }
             return "Waits until you release the key, then returns text with punctuation."
+        }
+    }
+
+    @ViewBuilder
+    private var unifiedModelStatus: some View {
+        switch state.unifiedModelStatus {
+        case .unavailable:
+            Text("Live+ downloads a 731 MB model the first time.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .downloading:
+            HStack(spacing: 8) {
+                if let progress = state.unifiedDownloadProgress {
+                    ProgressView(value: progress)
+                        .frame(width: 90)
+                    Text("Downloading the Live+ model (\(Int(progress * 100))%).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading the Live+ model…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case .ready:
+            if requestedMode == .unified {
+                Label("Live+ model ready", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
+            }
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -247,6 +304,280 @@ struct MeetingsTab: View {
         if panel.runModal() == .OK, let url = panel.url {
             prefs.meetingsFolder = url
         }
+    }
+}
+
+// MARK: - Vocabulary
+
+struct VocabularyTab: View {
+    @ObservedObject var prefs: UserPrefs
+    @State private var sample = ""
+    @FocusState private var focusedTerm: UUID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Budgie writes these words your way, in dictations and meeting transcripts. "
+                 + "It also catches near misses: other casing, split words like \u{201C}code x\u{201D}, "
+                 + "and made-up words that sound close. Add what it keeps writing under Heard as.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Text("Word or name").frame(width: 150, alignment: .leading)
+                Text("Heard as (comma-separated)")
+                Spacer()
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach($prefs.vocabulary) { $entry in
+                        row($entry)
+                    }
+                    if prefs.vocabulary.isEmpty {
+                        Text("No words yet.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                    }
+                }
+                // Room for the fields' borders inside the scroll view's clip.
+                .padding(2)
+            }
+            .frame(maxHeight: .infinity)
+
+            Button {
+                let entry = VocabularyEntry(term: "")
+                prefs.vocabulary.append(entry)
+                focusedTerm = entry.id
+            } label: {
+                Label("Add Word", systemImage: "plus")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Try it: type what Budgie wrote", text: $sample)
+                    .textFieldStyle(.roundedBorder)
+                Text(sample.isEmpty ? " " : VocabularyCorrector(entries: prefs.vocabulary).apply(to: sample))
+                    .font(.system(size: 12))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(20)
+    }
+
+    private func row(_ entry: Binding<VocabularyEntry>) -> some View {
+        HStack(spacing: 8) {
+            TextField("Medsender", text: entry.term)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 150)
+                .focused($focusedTerm, equals: entry.wrappedValue.id)
+            TextField("optional", text: heardAs(entry))
+                .textFieldStyle(.roundedBorder)
+            Button {
+                prefs.vocabulary.removeAll { $0.id == entry.wrappedValue.id }
+            } label: {
+                Image(systemName: "minus.circle")
+            }
+            .buttonStyle(.borderless)
+            .help("Remove")
+        }
+    }
+
+    /// The Heard as list, edited as one comma-separated field. Pieces are
+    /// stored untrimmed so the field reads back exactly as typed; matching
+    /// ignores the spaces.
+    private func heardAs(_ entry: Binding<VocabularyEntry>) -> Binding<String> {
+        Binding(
+            get: { entry.wrappedValue.heardAs.joined(separator: ",") },
+            set: { text in
+                entry.wrappedValue.heardAs = text.isEmpty
+                    ? []
+                    : text.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            }
+        )
+    }
+}
+
+// MARK: - Cleanup
+
+struct CleanupTab: View {
+    @ObservedObject var prefs: UserPrefs
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                CleanupStepsForm(steps: $prefs.cleanup, compact: false)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Apps with their own steps").font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        addAppMenu
+                    }
+                    Text("While one of these apps is in front, its steps are used instead, "
+                         + "e.g. no rewrite in Terminal, or a casual style in Messages.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach($prefs.appCleanupRules) { $rule in
+                        AppRuleRow(rule: $rule) {
+                            prefs.appCleanupRules.removeAll { $0.id == rule.id }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var addAppMenu: some View {
+        Menu("Add App") {
+            ForEach(runningApps, id: \.bundleID) { app in
+                Button(app.name) { add(bundleID: app.bundleID, name: app.name) }
+            }
+            Divider()
+            Button("Choose…") { chooseApp() }
+        }
+        .fixedSize()
+    }
+
+    private var runningApps: [(bundleID: String, name: String)] {
+        let taken = Set(prefs.appCleanupRules.map(\.bundleID))
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> (String, String)? in
+                guard let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier,
+                      !taken.contains(id), seen.insert(id).inserted else { return nil }
+                return (id, app.localizedName ?? id)
+            }
+            .sorted { $0.1.localizedCaseInsensitiveCompare($1.1) == .orderedAscending }
+            .map { (bundleID: $0.0, name: $0.1) }
+    }
+
+    private func add(bundleID: String, name: String) {
+        guard !prefs.appCleanupRules.contains(where: { $0.bundleID == bundleID }) else { return }
+        prefs.appCleanupRules.append(AppCleanupRule(bundleID: bundleID, appName: name, steps: prefs.cleanup))
+    }
+
+    private func chooseApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "Add"
+        guard panel.runModal() == .OK, let url = panel.url, let bundle = Bundle(url: url),
+              let id = bundle.bundleIdentifier else { return }
+        let name = FileManager.default.displayName(atPath: url.path)
+            .replacingOccurrences(of: ".app", with: "")
+        add(bundleID: id, name: name)
+    }
+}
+
+/// The cleanup toggles, for everywhere or for one app.
+private struct CleanupStepsForm: View {
+    @Binding var steps: CleanupSteps
+    let compact: Bool
+
+    private var rewriteStatus: AIRewriter.Availability { AIRewriter.shared.availability }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            step("Remove filler words", isOn: $steps.removeFillers,
+                 detail: "Drops um, uh and erm, and stutters like \u{201C}the the\u{201D}.")
+            step("Spoken punctuation", isOn: $steps.spokenPunctuation,
+                 detail: "Say \u{201C}comma\u{201D}, \u{201C}period\u{201D}, \u{201C}question mark\u{201D}, "
+                    + "\u{201C}new line\u{201D} or \u{201C}new paragraph\u{201D}. "
+                    + "\u{201C}Add a comma\u{201D} or \u{201C}a period of time\u{201D} stay words.")
+            step("Fit spacing and capitals to the cursor", isOn: $steps.smartSpacing,
+                 detail: "Adds a space after a word, capitalizes at a sentence start and not "
+                    + "mid-sentence. When typing into apps that report their text.")
+            step("Rewrite with Apple Intelligence", isOn: $steps.aiRewrite,
+                 detail: "Punctuated mode only. Fixes false starts and grammar on this Mac, "
+                    + "in your words; adds about a second. Live mode types as you speak, so it skips this.")
+            if steps.aiRewrite {
+                if case .unavailable(let reason) = rewriteStatus {
+                    Label(reason, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                }
+                TextField("Style (optional), e.g. casual, no full stop at the end", text: $steps.rewriteStyle)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.leading, 20)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func step(_ title: String, isOn: Binding<Bool>, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(title, isOn: isOn)
+            if !compact {
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 20)
+            }
+        }
+    }
+}
+
+private struct AppRuleRow: View {
+    @Binding var rule: AppCleanupRule
+    var onRemove: () -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 18, height: 18)
+                Text(rule.appName)
+                Spacer()
+                Text(summary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Button { expanded.toggle() } label: {
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                }
+                .buttonStyle(.borderless)
+                Button(action: onRemove) { Image(systemName: "minus.circle") }
+                    .buttonStyle(.borderless)
+                    .help("Remove")
+            }
+            if expanded {
+                CleanupStepsForm(steps: $rule.steps, compact: true)
+                    .padding(.leading, 26)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.07)))
+    }
+
+    private var summary: String {
+        let on = [
+            rule.steps.removeFillers ? "fillers" : nil,
+            rule.steps.spokenPunctuation ? "punctuation" : nil,
+            rule.steps.smartSpacing ? "spacing" : nil,
+            rule.steps.aiRewrite ? "rewrite" : nil,
+        ].compactMap { $0 }
+        return on.isEmpty ? "No cleanup" : on.joined(separator: ", ")
+    }
+
+    private var icon: NSImage {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rule.bundleID) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSImage(systemSymbolName: "app", accessibilityDescription: nil) ?? NSImage()
     }
 }
 

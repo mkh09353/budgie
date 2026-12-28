@@ -112,6 +112,7 @@ enum MeetingLibrary {
     /// is called on the calling queue.
     static func transcribe(
         folder: URL, engine: StandardTranscriber,
+        vocabulary: VocabularyCorrector? = nil,
         progress: (MeetingStage) -> Void
     ) throws -> MeetingTranscript {
         if !StandardTranscriber.standardModelAvailable { progress(.downloadingModel) }
@@ -120,19 +121,28 @@ enum MeetingLibrary {
         progress(.transcribingThem)
         let them = try words(in: folder.appendingPathComponent(MeetingRecorder.themFileName), engine: engine)
         progress(.saving)
-        return try save(folder: folder, me: me, them: them)
+        return try save(folder: folder, me: me, them: them, vocabulary: vocabulary)
     }
 
-    /// Merges each channel's words and writes `transcript.md`,
-    /// `transcript.json` and the preview.
-    static func save(folder: URL, me: [TranscriptWord], them: [TranscriptWord]) throws -> MeetingTranscript {
+    /// Merges each channel's words, spells the vocabulary right, and writes
+    /// `transcript.md`, `transcript.json` and the preview.
+    static func save(
+        folder: URL, me: [TranscriptWord], them: [TranscriptWord],
+        vocabulary: VocabularyCorrector? = nil
+    ) throws -> MeetingTranscript {
         let info = try readInfo(from: folder)
         let duration = info.duration ?? audioDuration(of: folder.appendingPathComponent(MeetingRecorder.meFileName))
-        let transcript = MeetingTranscript.merge(
+        var transcript = MeetingTranscript.merge(
             me: me, them: them, started: info.started, duration: duration,
             heardSystemAudio: info.heardSystemAudio ?? true,
             heardMicAudio: info.heardMicAudio ?? true
         )
+        if let vocabulary, !vocabulary.isEmpty {
+            transcript.lines = transcript.lines.map { line in
+                TranscriptLine(speaker: line.speaker, start: line.start, end: line.end,
+                               text: vocabulary.apply(to: line.text))
+            }
+        }
         try transcript.json().write(to: folder.appendingPathComponent(transcriptJSONFileName), options: .atomic)
         try Data(transcript.markdown().utf8)
             .write(to: folder.appendingPathComponent(transcriptFileName), options: .atomic)

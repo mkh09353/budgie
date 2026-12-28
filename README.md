@@ -45,7 +45,8 @@ The setup steps below are run from inside this `budgie/` folder, producing:
 budgie/
 ├── Sources/, build.sh, ...   ← the repo (tracked)
 ├── ParakeetCpp/              ← step 2  (git-ignored)
-└── models/                   ← step 3  (git-ignored)
+├── models/                   ← step 3  (git-ignored)
+└── TranscribeCpp/            ← step 4  (git-ignored, optional: Live+)
 ```
 
 ### 2. Build the parakeet.cpp C library
@@ -91,7 +92,31 @@ streaming RNN-T model used by default in **Settings... -> General -> Live
 mode**. The C streaming API expects 16 kHz mono float PCM; Budgie resamples the
 microphone tap before feeding chunks to parakeet.cpp.
 
-### 4. Build the app
+### 4. Build transcribe.cpp for Live+ (optional)
+
+Live+ mode runs NVIDIA's Parakeet Unified English model, which streams text with
+punctuation and capitals, on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
+with Metal. Skip this step and the app still builds; Live+ just reports that its
+library is missing.
+
+```sh
+git clone --depth 1 --branch v0.6.0 https://github.com/handy-computer/transcribe.cpp.git TranscribeCpp
+tools/build-transcribe.sh
+```
+
+This applies `tools/transcribe-shim/ggml-metal-idle-heartbeat.patch` (lets
+ggml-metal's residency thread sleep when idle instead of waking every 5 ms),
+builds transcribe.cpp's static libraries with the same portable CPU flags as
+step 2, and links them with Budgie's flat C wrapper
+(`tools/transcribe-shim/budgie_transcribe.c`) into one
+`TranscribeCpp/build-static/libbudgie_transcribe.dylib` that exports only the
+`btc_*` functions, so its ggml never meets parakeet.cpp's. `build.sh` copies it
+into `Contents/Frameworks/Transcribe/`. The 731 MB model is not bundled: Budgie
+downloads it into Application Support (checking its SHA-256) the first time
+Live+ is picked. For a `swift run` build, a copy at
+`models/parakeet-unified-en-0.6b-Q8_0.gguf` is used instead.
+
+### 5. Build the app
 
 ```sh
 APP_OUTPUT_DIR=/Applications ./build.sh

@@ -5,6 +5,8 @@
 #   Contents/MacOS/Budgie           the Swift menu-bar app
 #   Contents/Frameworks/Sparkle.framework
 #   Contents/Frameworks/Parakeet/   the parakeet.cpp C library + its ggml dylibs
+#   Contents/Frameworks/Transcribe/ transcribe.cpp for Live+ (optional; see
+#                                   tools/build-transcribe.sh)
 #   Contents/Resources/*.gguf       the streaming speech model
 #
 # parakeet.cpp's dylibs are built with absolute rpaths pointing at the build
@@ -26,6 +28,7 @@ REPO_ROOT="$(pwd)"
 APP_OUTPUT_DIR="${APP_OUTPUT_DIR:-${REPO_ROOT}}"
 PARAKEET_BUILD="${PARAKEET_BUILD:-${REPO_ROOT}/ParakeetCpp/build-shared}"
 STREAMING_MODEL="${STREAMING_MODEL:-${REPO_ROOT}/models/realtime_eou_120m-v1-q8_0.gguf}"
+TRANSCRIBE_LIB="${TRANSCRIBE_LIB:-${REPO_ROOT}/TranscribeCpp/build-static/libbudgie_transcribe.dylib}"
 ICON="${ICON:-${REPO_ROOT}/Budgie.icns}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-MacBird Development}"
 ENTITLEMENTS="${ENTITLEMENTS:-${REPO_ROOT}/Budgie.entitlements}"
@@ -133,6 +136,18 @@ for d in "${PARAKEET_DYLIBS[@]}"; do
   PARAKEET_BUNDLED_DYLIB_REFS+=("$target")
 done
 
+# transcribe.cpp (Live+) is one self-contained dylib with no rpaths to fix.
+# Without it the app still builds; Live+ then says the library is missing.
+TRANSCRIBE_BUNDLED=""
+if [[ -f "${TRANSCRIBE_LIB}" ]]; then
+  mkdir -p "${FW}/Transcribe"
+  TRANSCRIBE_BUNDLED="${FW}/Transcribe/libbudgie_transcribe.dylib"
+  ditto "${TRANSCRIBE_LIB}" "${TRANSCRIBE_BUNDLED}"
+else
+  echo "Note: ${TRANSCRIBE_LIB} not found — Live+ mode will be unavailable." >&2
+  echo "      Build it with tools/build-transcribe.sh." >&2
+fi
+
 echo "Copying streaming model ($(du -h "${STREAMING_MODEL}" | cut -f1))..."
 ditto "${STREAMING_MODEL}" "${RES}/$(basename "${STREAMING_MODEL}")"
 
@@ -218,6 +233,9 @@ xattr -cr "${BUNDLE}"
 for f in "${PARAKEET_BUNDLED_DYLIBS[@]}"; do
   codesign "${DYLIB_SIGN_OPTS[@]}" "$f"
 done
+if [[ -n "${TRANSCRIBE_BUNDLED}" ]]; then
+  codesign "${DYLIB_SIGN_OPTS[@]}" "${TRANSCRIBE_BUNDLED}"
+fi
 SPARKLE="${FW}/Sparkle.framework/Versions/B"
 SPARKLE_NESTED_CODE=(
   "${SPARKLE}/Autoupdate"

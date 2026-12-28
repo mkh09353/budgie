@@ -61,12 +61,6 @@ final class StreamingTranscriber: @unchecked Sendable {
     private let pendingBuffers = CoalescingQueue<AVAudioPCMBuffer>(
         capacity: StreamingRuntimePolicy.maximumPendingBufferCount
     )
-    private let streamFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32,
-        sampleRate: 16_000,
-        channels: 1,
-        interleaved: false
-    )!
 
     private var library: ParakeetLibrary?
     private var context: ParakeetContext?
@@ -75,14 +69,13 @@ final class StreamingTranscriber: @unchecked Sendable {
     private var pendingError: Error?
     private var runningTranscript = ""
     private var pendingSamples: [Float] = []
-    private var converter: AVAudioConverter?
+    private let resampler = PCMResampler()
     /// Main-thread count of sessions begun or cancelled. Partials carry the
     /// value their session started with and are dropped once it moves on, so
     /// text from a cancelled session can't leak into the next one.
     private var mainGeneration = 0
     /// The generation of the session the engine queue is working on.
     private var queueGeneration = 0
-    private var converterInputFormat: AVAudioFormat?
 
     func warmUp() {
         queue.async {
@@ -240,8 +233,7 @@ final class StreamingTranscriber: @unchecked Sendable {
         runningTranscript = ""
         pendingSamples.removeAll(keepingCapacity: true)
         pendingBuffers.reset()
-        converter = nil
-        converterInputFormat = nil
+        resampler.reset()
         setWarm(false)
     }
 
@@ -266,7 +258,7 @@ final class StreamingTranscriber: @unchecked Sendable {
                 try ensureLoaded()
                 guard let stream else { throw StreamingTranscriberError.notLoaded }
                 for buffer in batch.elements {
-                    pendingSamples.append(contentsOf: try pcm16kMono(from: buffer))
+                    pendingSamples.append(contentsOf: try resampler.samples(from: buffer))
                 }
                 try feedPendingSamples(to: stream, flush: false)
             }
@@ -304,7 +296,7 @@ final class StreamingTranscriber: @unchecked Sendable {
         let startedAt = ProcessInfo.processInfo.systemUptime
         let delta = try stream.feed(samples)
         let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
-        let audioDuration = Double(samples.count) / streamFormat.sampleRate
+        let audioDuration = Double(samples.count) / PCMResampler.outputFormat.sampleRate
         if elapsed > audioDuration {
             Log.warning(
                 .engine,
@@ -312,78 +304,6 @@ final class StreamingTranscriber: @unchecked Sendable {
             )
         }
         appendTranscriptDelta(delta)
-    }
-
-    private func pcm16kMono(from buffer: AVAudioPCMBuffer) throws -> [Float] {
-        if isStreamFormat(buffer.format) {
-            return try floatSamples(from: buffer)
-        }
-
-        let converter: AVAudioConverter
-        if let existing = self.converter,
-           let inputFormat = converterInputFormat,
-           formatsMatch(inputFormat, buffer.format) {
-            existing.reset()
-            converter = existing
-        } else {
-            guard let created = AVAudioConverter(from: buffer.format, to: streamFormat) else {
-                throw StreamingTranscriberError.resampleFailed("could not create converter")
-            }
-            self.converter = created
-            converterInputFormat = buffer.format
-            converter = created
-        }
-
-        let ratio = streamFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 4096
-        guard let converted = AVAudioPCMBuffer(
-            pcmFormat: streamFormat,
-            frameCapacity: capacity
-        ) else {
-            throw StreamingTranscriberError.resampleFailed("could not allocate output buffer")
-        }
-
-        var suppliedInput = false
-        var conversionError: NSError?
-        let status = converter.convert(to: converted, error: &conversionError) { _, outStatus in
-            if suppliedInput {
-                outStatus.pointee = .endOfStream
-                return nil
-            }
-            suppliedInput = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-
-        if status == .error {
-            throw StreamingTranscriberError.resampleFailed(
-                conversionError?.localizedDescription ?? "unknown converter error"
-            )
-        }
-
-        return try floatSamples(from: converted)
-    }
-
-    private func isStreamFormat(_ format: AVAudioFormat) -> Bool {
-        format.commonFormat == .pcmFormatFloat32 &&
-            format.channelCount == 1 &&
-            abs(format.sampleRate - streamFormat.sampleRate) < 0.5
-    }
-
-    private func formatsMatch(_ lhs: AVAudioFormat, _ rhs: AVAudioFormat) -> Bool {
-        lhs.commonFormat == rhs.commonFormat &&
-            lhs.channelCount == rhs.channelCount &&
-            lhs.isInterleaved == rhs.isInterleaved &&
-            abs(lhs.sampleRate - rhs.sampleRate) < 0.5
-    }
-
-    private func floatSamples(from buffer: AVAudioPCMBuffer) throws -> [Float] {
-        let count = Int(buffer.frameLength)
-        guard count > 0 else { return [] }
-        guard let channel = buffer.floatChannelData?[0] else {
-            throw StreamingTranscriberError.invalidPCMBuffer
-        }
-        return Array(UnsafeBufferPointer(start: channel, count: count))
     }
 
     private func appendTranscriptDelta(_ delta: String) {
